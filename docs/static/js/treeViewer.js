@@ -196,13 +196,13 @@ window.treeViewer = new TreeViewer()
 treeViewer.showOpenButton()
 
 let prepareSubmitGenerationRef = prepare_submit_generation, submitMultiplayerRef = submit_multiplayer
-prepare_submit_generation = async () => {
+prepare_submit_generation = async (onSubmitted = null) => {
     if (!!treeHandler.enabled) {
         treeHandler.addTreeBranch(concat_gametext())
-        await prepareSubmitGenerationRef()
+        await prepareSubmitGenerationRef(onSubmitted)
     }
     else {
-        await prepareSubmitGenerationRef()
+        await prepareSubmitGenerationRef(onSubmitted)
     }
 }
 
@@ -210,17 +210,6 @@ submit_multiplayer = (fullUpdate) => {
     treeHandler.addTreeBranch(concat_gametext())
     submitMultiplayerRef(fullUpdate)
 }
-
-let lastPendingResponse = null, waitingForCompletion = false
-setInterval(() => {
-    if (waitingForCompletion && !pending_response_id) {
-        treeHandler.addTreeBranch(concat_gametext())
-        waitingForCompletion = false
-    }
-    else if (!!pending_response_id && !waitingForCompletion) {
-        waitingForCompletion = true
-    }
-}, 1000)
 
 mermaid.initialize({
     maxTextSize: 100000,

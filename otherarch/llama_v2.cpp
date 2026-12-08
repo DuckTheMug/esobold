@@ -10,13 +10,7 @@
 
 #include "ggml_v2.h"
 
-#ifdef GGML_USE_CUDA
-#include "ggml_v2-cuda.h"
-#endif
-#if defined(GGML_USE_CLBLAST)
-#include "ggml_v2-opencl.h"
-#endif
-
+#include "kcpp_backend.h"
 
 #include <array>
 #include <ctime>
@@ -305,11 +299,21 @@ static std::string llama_v2_format_tensor_shape(const std::vector<uint32_t> & ne
 }
 
 static size_t llama_v2_calc_tensor_size(const std::vector<uint32_t> & ne, enum ggml_v2_type type) {
+    if (ne.empty() || type < 0 || type >= GGML_V2_TYPE_COUNT) {
+        throw format_old("invalid tensor shape or type");
+    }
+    const size_t block_size = ggml_v2_blck_size(type);
+    if (ne[0] == 0 || block_size == 0 || ne[0] % block_size != 0) {
+        throw format_old("invalid tensor row size %u for block size %zu", ne[0], block_size);
+    }
     size_t size = ggml_v2_type_size(type);
     for (uint32_t dim : ne) {
+        if (dim == 0) {
+            throw format_old("invalid zero-sized tensor dimension");
+        }
         size = checked_mul2<size_t>(size, dim);
     }
-    return size / ggml_v2_blck_size(type);
+    return checked_div2(size, block_size);
 }
 
 struct llama_v2_load_tensor_shard {
@@ -500,12 +504,15 @@ struct llama_v2_file_loader {
             uint32_t n_dims = file.read_u32();
             uint32_t name_len = file.read_u32();
             shard.type = (enum ggml_v2_type) file.read_u32();
+            if (n_dims < 1 || n_dims > 2) {
+                throw format_old("llama.cpp: invalid tensor dimension count %u", n_dims);
+            }
+            if (name_len == 0 || name_len > 1024) {
+                throw format_old("llama.cpp: invalid tensor name length %u", name_len);
+            }
             shard.ne.resize(n_dims);
             file.read_raw(shard.ne.data(), sizeof(shard.ne[0]) * n_dims);
             std::string name = file.read_string(name_len);
-            if (n_dims < 1 || n_dims > 2) {
-                throw format_old("llama.cpp: tensor '%s' should not be %u-dimensional", name.c_str(), n_dims);
-            }
             switch (shard.type) {
                 case GGML_V2_TYPE_F32:
                 case GGML_V2_TYPE_F16:
@@ -1068,7 +1075,7 @@ static void llama_v2_model_load_internal(
     ml->load_all_data(progress_callback, progress_callback_user_data, use_mlock ? &lctx.model.mlock_mmap : NULL);
 
     model.mapping = std::move(ml->mapping);
-#if defined(GGML_USE_CUDA)
+    if (kcpp_backend_check(KCPP_BACKENDS_USE_CUDA))
     {
         const int n_gpu = std::min(n_gpu_layers, int(hparams.n_layer));
         if(GetQuantsUnshuffled())
@@ -1081,17 +1088,17 @@ static void llama_v2_model_load_internal(
         for (int i = 0; i < n_gpu; ++i) {
             const auto & layer = model.layers[i];
 
-            ggml_v2_cuda_transform_tensor(layer.wq); vram_total += ggml_v2_nbytes(layer.wq);
-            ggml_v2_cuda_transform_tensor(layer.wk); vram_total += ggml_v2_nbytes(layer.wk);
-            ggml_v2_cuda_transform_tensor(layer.wv); vram_total += ggml_v2_nbytes(layer.wv);
-            ggml_v2_cuda_transform_tensor(layer.wo); vram_total += ggml_v2_nbytes(layer.wo);
-            ggml_v2_cuda_transform_tensor(layer.w1); vram_total += ggml_v2_nbytes(layer.w1);
-            ggml_v2_cuda_transform_tensor(layer.w2); vram_total += ggml_v2_nbytes(layer.w2);
-            ggml_v2_cuda_transform_tensor(layer.w3); vram_total += ggml_v2_nbytes(layer.w3);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.wq); vram_total += ggml_v2_nbytes(layer.wq);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.wk); vram_total += ggml_v2_nbytes(layer.wk);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.wv); vram_total += ggml_v2_nbytes(layer.wv);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.wo); vram_total += ggml_v2_nbytes(layer.wo);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.w1); vram_total += ggml_v2_nbytes(layer.w1);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.w2); vram_total += ggml_v2_nbytes(layer.w2);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(layer.w3); vram_total += ggml_v2_nbytes(layer.w3);
         }
         if (n_gpu_layers > (int) hparams.n_layer) {
             fprintf(stderr, "%s: [old cublas] offloading output layer to GPU\n", __func__);
-            ggml_v2_cuda_transform_tensor(model.output); vram_total += ggml_v2_nbytes(model.output);
+            kcpp_backend_cuda_ggmlv2_transform_tensor(model.output); vram_total += ggml_v2_nbytes(model.output);
         }
 
         fprintf(stderr, "%s: [old cublas] total VRAM used: %zu MB\n", __func__, vram_total / 1024 / 1024);
@@ -1104,45 +1111,6 @@ static void llama_v2_model_load_internal(
             }
         }
     }
-#elif defined(GGML_USE_CLBLAST)
-    {
-        const int n_gpu = std::min(n_gpu_layers, int(hparams.n_layer));
-        if(GetQuantsUnshuffled())
-        {
-
-        fprintf(stderr, "%s: [opencl] offloading %d layers to GPU\n", __func__, n_gpu);
-
-        size_t vram_total = 0;
-
-        for (int i = 0; i < n_gpu; ++i) {
-            const auto & layer = model.layers[i];
-
-            ggml_v2_cl_transform_tensor(layer.wq); vram_total += ggml_v2_nbytes(layer.wq);
-            ggml_v2_cl_transform_tensor(layer.wk); vram_total += ggml_v2_nbytes(layer.wk);
-            ggml_v2_cl_transform_tensor(layer.wv); vram_total += ggml_v2_nbytes(layer.wv);
-            ggml_v2_cl_transform_tensor(layer.wo); vram_total += ggml_v2_nbytes(layer.wo);
-            ggml_v2_cl_transform_tensor(layer.w1); vram_total += ggml_v2_nbytes(layer.w1);
-            ggml_v2_cl_transform_tensor(layer.w2); vram_total += ggml_v2_nbytes(layer.w2);
-            ggml_v2_cl_transform_tensor(layer.w3); vram_total += ggml_v2_nbytes(layer.w3);
-        }
-        if (n_gpu_layers > (int) hparams.n_layer) {
-            fprintf(stderr, "%s: [opencl] offloading output layer to GPU\n", __func__);
-            ggml_v2_cl_transform_tensor(model.output); vram_total += ggml_v2_nbytes(model.output);
-        }
-
-        fprintf(stderr, "%s: [opencl] total VRAM used: %zu MB\n", __func__, vram_total / 1024 / 1024);
-        }
-        else
-        {
-            if(n_gpu>0)
-            {
-                printf("\n[WARNING: Old format does not support GPU offloading! It will be deactivated!]\n");
-            }
-        }
-    }
-#else
-    (void) n_gpu_layers;
-#endif
 
     // loading time will be recalculate after the first eval, so
     // we take page faults deferred by mmap() into consideration
@@ -2397,16 +2365,32 @@ int llama_v2_apply_lora_from_file_internal(struct llama_v2_context * ctx, const 
             break;
         }
 
+        if (n_dims < 1 || n_dims > 2) {
+            fprintf(stderr, "%s: invalid n_dims %d in lora file\n", __func__, n_dims);
+            return 1;
+        }
+
         int32_t ne[2] = { 1, 1 };
         for (int i = 0; i < n_dims; ++i) {
             fin.read(reinterpret_cast<char *>(&ne[i]), sizeof(ne[i]));
         }
 
-        std::string name;
-        {
-            char buf[1024];
-            fin.read(buf, length);
-            name = std::string(buf, length);
+        if (length <= 0 || length > 1024) {
+            fprintf(stderr, "%s: invalid tensor name length %d in lora file\n", __func__, length);
+            return 1;
+        }
+        for (int i = 0; i < n_dims; ++i) {
+            if (ne[i] <= 0) {
+                fprintf(stderr, "%s: invalid tensor dimension %d in lora file\n", __func__, ne[i]);
+                return 1;
+            }
+        }
+
+        std::string name((size_t) length, '\0');
+        fin.read(&name[0], length);
+        if (!fin) {
+            fprintf(stderr, "%s: truncated tensor name in lora file\n", __func__);
+            return 1;
         }
 
         // check for lora suffix and get the type of tensor

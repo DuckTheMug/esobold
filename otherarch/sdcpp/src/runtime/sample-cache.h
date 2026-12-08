@@ -1,6 +1,8 @@
 #ifndef __SD_RUNTIME_SAMPLE_CACHE_H__
 #define __SD_RUNTIME_SAMPLE_CACHE_H__
 
+#include "config.h"
+
 #include <vector>
 
 #include "core/tensor.hpp"
@@ -46,11 +48,12 @@ namespace sd_sample {
 
         bool before_condition(const void* condition, const sd::Tensor<float>& input, sd::Tensor<float>* output);
         void after_condition(const void* condition, const sd::Tensor<float>& input, const sd::Tensor<float>& output);
+        void invalidate_condition(const void* condition);
         bool is_step_skipped() const;
     };
 
     SampleCacheRuntime init_sample_cache_runtime(SDVersion version,
-                                                 const sd_cache_params_t* cache_params,
+                                                 const sd::CacheConfig* cache_params,
                                                  Denoiser* denoiser,
                                                  const std::vector<float>& sigmas);
 
